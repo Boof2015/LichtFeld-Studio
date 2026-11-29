@@ -596,6 +596,7 @@ namespace lfs::vis {
             const Viewport& primary_viewport,
             const SplitViewService& split_view_service,
             const RenderSettings& settings,
+            const bool wipe,
             const glm::vec2& screen_viewport_pos,
             const glm::vec2& screen_viewport_size) {
             std::vector<ViewportInteractionPanel> panels;
@@ -627,7 +628,7 @@ namespace lfs::vis {
             };
 
             const auto layouts = split_view_service.panelLayouts(settings, full_screen_width);
-            if (!layouts || full_screen_width <= 1) {
+            if (wipe || !layouts || full_screen_width <= 1) {
                 make_panel(SplitViewPanelId::Left, &primary_viewport, 0.0f, screen_viewport_size.x);
                 return panels;
             }
@@ -1830,7 +1831,7 @@ namespace lfs::vis {
                               vulkan_external_viewport_image_view_, vulkan_external_viewport_image_layout_,
                               vulkan_external_viewport_image_generation_, vulkan_viewport_image_size_,
                               vulkan_viewport_image_alloc_size_, vulkan_viewport_coordinate_size_, vulkan_viewport_image_flip_y_,
-                              vulkan_gt_comparison_content_size_, split_view_image_generation_, split_left_image_generation_,
+                              split_view_image_generation_, split_left_image_generation_,
                               split_right_image_generation_, split_left_source_, split_left_source_size_, split_left_source_camera_uid_,
                               split_left_source_undistorted_, split_right_source_size_, gt_async_held_display_,
                               vksplat_stale_frame_guard_, parked_arena_retry_, last_logged_vksplat_render_error_,
@@ -1917,7 +1918,15 @@ namespace lfs::vis {
     }
 
     void RenderingManager::configureSurfacePicking(FrameContext& frame) const {
-        frame.exact_surface_picking = exact_surface_picking_;
+        constexpr DirtyMask camera_flags = DirtyFlag::CAMERA | DirtyFlag::OVERLAY;
+        const bool camera_only = (frame.frame_dirty & DirtyFlag::CAMERA) &&
+                                 !(frame.frame_dirty & ~camera_flags);
+        // Camera motion needs color, not a new full-image exact-depth replay.
+        // A pending point request marks VIEWPORT and still obtains exact depth.
+        frame.exact_surface_picking = exactSurfacePicking() &&
+                                      (!camera_only || frame.training_active || frame.deterministic_export ||
+                                       splitViewUsesGTComparison(frame.settings.split_view_mode) ||
+                                       splitViewUsesPLYComparison(frame.settings.split_view_mode));
     }
 
     RenderingManager::VulkanFrameResult RenderingManager::drawVulkanFrame(const RenderContext& context) {
@@ -2076,6 +2085,9 @@ namespace lfs::vis {
             }
 
             auto& split = vulkan_mesh_frame_.split_view;
+            // A cached two-camera image cannot be reused on the first wipe frame.
+            if (isSplitWipeActive() && split.left.normalize_x_to_panel)
+                return false;
             // PLY panels are rendered with a 12.5%-viewport-width overlap around
             // the cached splitter. A drag inside that overlap only changes the
             // composite divider; leaving it is the point where panel renders must
@@ -2146,6 +2158,7 @@ namespace lfs::vis {
             context.viewport,
             split_view_service_,
             frame_settings,
+            isSplitWipeActive(),
             screen_viewport_pos,
             screen_viewport_size);
         if (!context.preparing_import)
@@ -2202,7 +2215,7 @@ namespace lfs::vis {
         const bool only_split_position_pending =
             (pending_dirty & ~DirtyFlag::SPLIT_POSITION) == 0;
         const bool split_position_requires_panel_rerender =
-            split_view_service_.isIndependentDualActive(frame_settings);
+            split_view_service_.isIndependentDualActive(frame_settings) && !isSplitWipeActive();
         // Import validation must execute panel allocations, not reuse the
         // splitter's cached image while other dirty work remains deferred.
         if (!context.preparing_import && (pending_dirty & DirtyFlag::SPLIT_POSITION) != 0 &&
@@ -2683,9 +2696,14 @@ namespace lfs::vis {
             }
         } viewer_borrow_publisher{live_trainer, vksplat_viewport_renderer_.get()};
 
-        scene_state.reveal = sequencer_reveal_;
-        if (scene_manager)
-            attachCustomEffect(scene_state, *scene_manager, scene_time_);
+        // Explicit panel models are rendered without scene-wide meshes or effects.
+        if (independent_panel_overrides_) {
+            scene_state.meshes.clear();
+        } else {
+            scene_state.reveal = sequencer_reveal_;
+            if (scene_manager)
+                attachCustomEffect(scene_state, *scene_manager, scene_time_);
+        }
         FrameContext frame_ctx{
             .viewport = context.viewport,
             .viewport_region = context.viewport_region,
@@ -2779,7 +2797,7 @@ namespace lfs::vis {
         lfs::rendering::FrameMetadata rendered_metadata{};
         std::string render_error;
         bool rendered_image_contains_ground_truth = false;
-        glm::ivec2 rendered_gt_content_size{0, 0};
+        std::optional<GTComparisonGuideCamera> rendered_gt_camera;
         std::optional<SplitViewInfo> rendered_split_info;
         VulkanSplitViewParams pending_split_view{};
         // Mesh shown on each PLY-comparison side; null where that side is a splat node.
@@ -3904,7 +3922,9 @@ namespace lfs::vis {
                                     make_split_panel(compare_panel, frame_settings.split_position, 1.0f, false);
                                 rendered_metadata = compare_panel.metadata;
                                 rendered_image_contains_ground_truth = true;
-                                rendered_gt_content_size = gt_size;
+                                if (render_camera) {
+                                    rendered_gt_camera = GTComparisonGuideCamera{*render_camera, render_gt_size};
+                                }
                                 std::string mode_label = "GT Compare";
                                 const char* left_name = "Ground Truth";
                                 const char* right_name = "Rendered";
@@ -3949,31 +3969,45 @@ namespace lfs::vis {
         } else if (splitViewUsesIndependentPanels(frame_settings.split_view_mode)) {
             if (const auto layouts = split_view_service_.panelLayouts(frame_settings, render_size.x);
                 layouts && render_size.x > 1) {
-                auto left = render_panel_image(
-                    context.viewport,
-                    {std::max((*layouts)[0].width, 1), render_size.y},
-                    SplitViewPanelId::Left,
-                    std::nullopt,
-                    nullptr,
-                    nullptr,
-                    VksplatViewportRenderer::OutputSlot::SplitLeft);
-                auto right = render_panel_image(
-                    split_view_service_.secondaryViewport(),
-                    {std::max((*layouts)[1].width, 1), render_size.y},
-                    SplitViewPanelId::Right,
-                    std::nullopt,
-                    nullptr,
-                    nullptr,
-                    VksplatViewportRenderer::OutputSlot::SplitRight);
+                const bool wipe = isSplitWipeActive();
+                const auto render_panel = [&](const SplitViewPanelId panel, const Viewport& viewport,
+                                              const VksplatViewportRenderer::OutputSlot output) {
+                    const auto index = splitViewPanelIndex(panel);
+                    // The wipe clips two full projections at presentation time.
+                    const glm::ivec2 size = wipe ? render_size : glm::ivec2{std::max((*layouts)[index].width, 1), render_size.y};
+                    const auto* overrides = independent_panel_overrides_ ? &independent_panel_overrides_->panels[index] : nullptr;
+                    if (!overrides || !scene_manager)
+                        return render_panel_image(viewport, size, panel, std::nullopt, nullptr, nullptr, output);
+
+                    const auto& scene = scene_manager->getScene();
+                    auto request = buildViewportRenderRequest(frame_ctx, size, &viewport, panel);
+                    auto transforms = frame_ctx.scene_state.model_transforms;
+                    std::vector<bool> visible(transforms.size(), false);
+                    for (const auto& slot : scene.getVisibleSplatNodeSlots()) {
+                        if (!slot.node || slot.slot_index >= transforms.size())
+                            continue;
+                        visible[slot.slot_index] = std::find(overrides->visible_nodes.begin(), overrides->visible_nodes.end(),
+                                                             slot.node->uuid) != overrides->visible_nodes.end();
+                        for (const auto& [uuid, transform] : overrides->transforms) {
+                            if (slot.node->uuid == uuid)
+                                transforms[slot.slot_index] = transform * transforms[slot.slot_index];
+                        }
+                    }
+                    return render_panel_image(viewport, size, panel, visible, nullptr, &transforms, output, &request);
+                };
+                auto left = render_panel(SplitViewPanelId::Left, context.viewport,
+                                         VksplatViewportRenderer::OutputSlot::SplitLeft);
+                auto right = render_panel(SplitViewPanelId::Right, wipe ? context.viewport : split_view_service_.secondaryViewport(),
+                                          VksplatViewportRenderer::OutputSlot::SplitRight);
                 if (left && right) {
                     pending_split_view.enabled = true;
                     pending_split_view.split_position = frame_settings.split_position;
                     pending_split_view.background = frame_settings.background_color;
                     pending_split_view.content_rect = {0, 0, render_size.x, render_size.y};
                     pending_split_view.left = make_split_panel(
-                        *left, (*layouts)[0].start_position, (*layouts)[0].end_position, true);
+                        *left, (*layouts)[0].start_position, (*layouts)[0].end_position, !wipe);
                     pending_split_view.right = make_split_panel(
-                        *right, (*layouts)[1].start_position, (*layouts)[1].end_position, true);
+                        *right, (*layouts)[1].start_position, (*layouts)[1].end_position, !wipe);
                     rendered_metadata = makeSplitMetadata(left->metadata, right->metadata, frame_settings.split_position);
                     rendered_split_info = SplitViewInfo{
                         .enabled = true,
@@ -3981,6 +4015,7 @@ namespace lfs::vis {
                         .detail_label = "Primary | Secondary",
                         .left_name = "Primary View",
                         .right_name = "Secondary View"};
+
                 } else {
                     render_error = left ? right.error() : left.error();
                 }
@@ -4169,7 +4204,7 @@ namespace lfs::vis {
             pending_split_view.coordinate_extent =
                 rendered_image_contains_ground_truth ? gt_comparison_size : render_size;
             if (environmentBackgroundUsesTransparentViewerCompositing(frame_settings)) {
-                const bool independent = splitViewUsesIndependentPanels(frame_settings.split_view_mode);
+                const bool independent = splitViewUsesIndependentPanels(frame_settings.split_view_mode) && !isSplitWipeActive();
                 const auto panel_environment = [&](const Viewport& viewport, const VulkanSplitViewPanel& panel) {
                     const glm::ivec2 size = independent
                                                 ? glm::ivec2{std::max(static_cast<int>(std::lround(
@@ -4207,15 +4242,9 @@ namespace lfs::vis {
         } else if (render_point_cloud &&
                    (!has_visible_gaussian_model || hasRenderableGaussians(model)) &&
                    ((frame_settings.point_cloud_mode && has_visible_gaussian_model) || has_point_cloud)) {
-            // Brush edits mutate sh0 in place — same tensor pointer but new
-            // contents. Invalidate the derived-colors cache so the next frame
-            // re-derives + re-uploads.
-            if ((frame_dirty & DirtyFlag::SPLATS) != 0) {
-                point_cloud_colors_cache_key_ = nullptr;
-                point_cloud_colors_cache_size_ = 0;
-                point_cloud_colors_cache_ = lfs::core::Tensor{};
-                ++point_cloud_data_revision_;
-            }
+            // Edits write splat data in place behind the same tensor pointers; each one
+            // advances point_cloud_data_revision_ (markDirty with SPLATS).
+            const std::uint64_t data_revision = point_cloud_data_revision_.load(std::memory_order_relaxed);
             std::vector<glm::mat4> point_cloud_transforms_storage;
             const std::vector<glm::mat4>* transforms_for_request = nullptr;
             if (frame_settings.point_cloud_mode && has_visible_gaussian_model) {
@@ -4226,9 +4255,6 @@ namespace lfs::vis {
             }
             auto pc_request = buildPointCloudRenderRequest(
                 frame_ctx, render_size, *transforms_for_request);
-            if ((frame_dirty & DirtyFlag::SELECTION) != 0) {
-                ++point_cloud_preview_selection_revision_;
-            }
 
             // Vulkan-native path: skip CUDA staging, drive an external VkImage
             // straight through the same plumbing the VkSplat backend uses.
@@ -4252,6 +4278,7 @@ namespace lfs::vis {
                         sh0.is_valid() ? static_cast<std::size_t>(sh0.size(0)) : 0;
                     if (sh0_key != point_cloud_colors_cache_key_ ||
                         sh0_count != point_cloud_colors_cache_size_ ||
+                        data_revision != point_cloud_colors_cache_revision_ ||
                         !point_cloud_colors_cache_.is_valid()) {
                         try {
                             point_cloud_colors_cache_ =
@@ -4262,6 +4289,7 @@ namespace lfs::vis {
                         }
                         point_cloud_colors_cache_key_ = sh0_key;
                         point_cloud_colors_cache_size_ = sh0_count;
+                        point_cloud_colors_cache_revision_ = data_revision;
                     }
                     splat_positions = model->get_means();
                     positions_ptr = &splat_positions;
@@ -4276,8 +4304,8 @@ namespace lfs::vis {
                     fillPointCloudVulkanRequest(vk_req, pc_request, frame_settings);
                 vk_req.positions = positions_ptr;
                 vk_req.colors = colors_ptr;
-                vk_req.positions_revision = point_cloud_data_revision_;
-                vk_req.colors_revision = point_cloud_data_revision_;
+                vk_req.positions_revision = data_revision;
+                vk_req.colors_revision = data_revision;
                 if (frame_settings.point_cloud_mode && has_visible_gaussian_model &&
                     model->has_deleted_mask() && model->deleted_mask_matches_size()) {
                     vk_req.deleted_mask = &model->deleted();
@@ -4286,8 +4314,8 @@ namespace lfs::vis {
                     // silent cache reuse after densify/compact.
                     vk_req.deleted_mask_revision = model->deleted_mask_version();
                 }
-                vk_req.selection_revision = point_cloud_preview_selection_revision_;
-                vk_req.preview_selection_revision = point_cloud_preview_selection_revision_;
+                vk_req.selection_revision = point_cloud_preview_selection_revision_.load(std::memory_order_relaxed);
+                vk_req.preview_selection_revision = vk_req.selection_revision;
 
                 LOG_TIMER("renderVulkanFrame.point_cloud_vulkan");
                 auto render_result = point_cloud_vulkan_renderer_->render(
@@ -4714,7 +4742,6 @@ namespace lfs::vis {
                                     vulkan_viewport_image_size_ = render_result.size;
                                     vulkan_viewport_image_alloc_size_ = render_result.size;
                                     vulkan_viewport_image_flip_y_ = render_result.flip_y;
-                                    vulkan_gt_comparison_content_size_ = {0, 0};
                                     viewport_artifact_service_.updateFromImageOutput(
                                         corrected_image, metadata, render_result.size, true);
                                     if (transparent_viewer_compositing) {
@@ -4998,6 +5025,7 @@ namespace lfs::vis {
              pending_split_view.enabled);
         if (publish_gpu_pass) {
             VulkanMeshFrame gpu_mesh_frame = populateMeshFrame(frame_ctx, frame_settings, pending_split_view, environment_map_path);
+            gpu_mesh_frame.gt_camera = rendered_gt_camera;
             populate_split_mesh_panels(gpu_mesh_frame);
 
             // Splat depth -> mesh-pass z-test sources. Independent split views
@@ -5040,8 +5068,6 @@ namespace lfs::vis {
         if (!rendered_image && publish_gpu_pass) {
             vksplat_stale_frame_guard_.onSuccess();
             clearVulkanViewportImageState(render_size, false);
-            vulkan_gt_comparison_content_size_ =
-                rendered_image_contains_ground_truth ? rendered_gt_content_size : glm::ivec2{0, 0};
             FrameResources split_info_resources;
             if (rendered_split_info) {
                 split_info_resources.split_view_executed = true;
@@ -5087,33 +5113,7 @@ namespace lfs::vis {
                         if (!capture_params.left.image || !capture_params.right.image) {
                             return {};
                         }
-                        // content_rect is authored in coordinate_extent
-                        // space; the capture tensor is current_size. Match
-                        // recordScenePass: per-edge rounding into output pixels.
-                        // Capture has no on-screen viewport offset.
-                        if (capture_params.coordinate_extent.x > 0 &&
-                            capture_params.coordinate_extent.y > 0 &&
-                            capture_params.coordinate_extent != current_size) {
-                            const float scale_x =
-                                static_cast<float>(current_size.x) /
-                                static_cast<float>(capture_params.coordinate_extent.x);
-                            const float scale_y =
-                                static_cast<float>(current_size.y) /
-                                static_cast<float>(capture_params.coordinate_extent.y);
-                            const int left = static_cast<int>(
-                                std::lround(capture_params.content_rect.x * scale_x));
-                            const int top = static_cast<int>(
-                                std::lround(capture_params.content_rect.y * scale_y));
-                            const int right = static_cast<int>(std::lround(
-                                (capture_params.content_rect.x + capture_params.content_rect.z) *
-                                scale_x));
-                            const int bottom = static_cast<int>(std::lround(
-                                (capture_params.content_rect.y + capture_params.content_rect.w) *
-                                scale_y));
-                            capture_params.content_rect = {
-                                left, top, std::max(right - left, 1), std::max(bottom - top, 1)};
-                            capture_params.coordinate_extent = current_size;
-                        }
+                        capture_params.content_rect = capture_params.contentRectAt(current_size);
                         return composeSplitViewCpu(capture_params, current_size);
                     },
                     rendered_metadata,
@@ -5287,8 +5287,6 @@ namespace lfs::vis {
         vulkan_viewport_image_alloc_size_ = render_size;
         vulkan_viewport_coordinate_size_ = current_size;
         vulkan_viewport_image_flip_y_ = !rendered_metadata.flip_y;
-        vulkan_gt_comparison_content_size_ =
-            rendered_image_contains_ground_truth ? rendered_gt_content_size : glm::ivec2{0, 0};
         viewport_artifact_service_.updateFromImageOutput(
             std::move(viewport_image), rendered_metadata, render_size, true);
         release_inactive_split_outputs();
