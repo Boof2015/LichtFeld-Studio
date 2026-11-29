@@ -1,0 +1,140 @@
+# SPDX-FileCopyrightText: 2025 LichtFeld Studio Authors
+# SPDX-License-Identifier: GPL-3.0-or-later
+
+# Based on the Ubuntu CUDA build in ubuntu.yml at 393aa427.
+name: Build Linux Artifact
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-24.04
+    container:
+      image: nvidia/cuda:12.8.0-devel-ubuntu24.04
+    defaults:
+      run:
+        shell: bash
+    env:
+      VCPKG_ROOT: /opt/vcpkg
+      VCPKG_BUILD_TYPE: release
+      VCPKG_FORCE_SYSTEM_BINARIES: 1
+      VCPKG_MAX_CONCURRENCY: 2
+      CC: gcc-14
+      CXX: g++-14
+      CMAKE_MAKE_PROGRAM: /usr/bin/ninja
+      CUDA_PATH: /usr/local/cuda
+
+    steps:
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y ca-certificates gpg wget
+
+          # CMake 3.30+ from Kitware
+          wget -qO- https://apt.kitware.com/keys/kitware-archive-latest.asc | gpg --dearmor > /usr/share/keyrings/kitware-archive-keyring.gpg
+          echo 'deb [signed-by=/usr/share/keyrings/kitware-archive-keyring.gpg] https://apt.kitware.com/ubuntu/ noble main' | tee /etc/apt/sources.list.d/kitware.list >/dev/null
+          apt-get update
+
+          # CMake is pinned: 4.4.1 regressed check_symbol_exists, which stops
+          # honouring CMAKE_REQUIRED_FLAGS and silently fails feature detection
+          # (upstream: gitlab.kitware.com/cmake/cmake/-/work_items/28001).
+          # Unpinned installs silently misconfigure ports rather than failing loudly.
+          apt-get install -y git curl unzip \
+            cmake=4.4.0-0kitware1ubuntu24.04.1 cmake-data=4.4.0-0kitware1ubuntu24.04.1 \
+            gcc-14 g++-14 ccache ninja-build \
+            zip tar pkg-config python3 python3-dev python3-venv libxinerama-dev libxcursor-dev xorg-dev libglu1-mesa-dev \
+            libwayland-dev libxkbcommon-dev libegl-dev libdecor-0-dev libibus-1.0-dev libdbus-1-dev \
+            libsystemd-dev libgtk-3-dev \
+            nasm autoconf autoconf-archive automake libtool zstd
+
+          update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-14 100 \
+                              --slave /usr/bin/g++ g++ /usr/bin/g++-14
+
+      - name: Checkout source
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Set up vcpkg
+        run: |
+          git clone https://github.com/microsoft/vcpkg.git "$VCPKG_ROOT"
+          "$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
+          echo 'set(VCPKG_BUILD_TYPE release)' >> "$VCPKG_ROOT/triplets/x64-linux.cmake"
+          # Newer upstream revisions include patches for vcpkg's download cache.
+          if [[ -d .github/vcpkg-downloads ]]; then
+            mkdir -p "$VCPKG_ROOT/downloads"
+            cp -a .github/vcpkg-downloads/. "$VCPKG_ROOT/downloads/"
+          fi
+
+      - name: Cache vcpkg packages
+        uses: actions/cache@v6
+        with:
+          path: /github/home/.cache/vcpkg/archives
+          key: linux-portable-vcpkg-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json', '.github/overlays/**', '.github/workflows/linux-artifact.yml') }}
+          restore-keys: linux-portable-vcpkg-
+
+      - name: Configure portable Release build
+        run: |
+          python3 tools/ci_retry_configure.py -- cmake -B build -S . -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc \
+            -DCMAKE_INSTALL_BINDIR=bin -DCMAKE_INSTALL_LIBDIR=lib \
+            -DBUILD_PORTABLE=ON -DBUILD_PYTHON_STUBS=OFF \
+            -DLFS_DEV_IMPORT_SOURCE_PYTHON=OFF -DLFS_DEV_IMPORT_SOURCE_RESOURCES=OFF \
+            -DLFS_VCPKG_CLEAN_AFTER_BUILD=ON
+
+      - name: Build
+        run: cmake --build build --parallel "$(nproc)"
+
+      - name: Install portable distribution
+        run: cmake --install build --prefix "$PWD/dist/LichtFeld-Studio" --strip
+
+      - name: Check installed launcher
+        run: |
+          # --help loads the installed binary. Supply the driver stub only for this GPU-less runner.
+          stub_dir="$RUNNER_TEMP/cuda-driver-stub"
+          mkdir -p "$stub_dir"
+          ln -s "$CUDA_PATH/lib64/stubs/libcuda.so" "$stub_dir/libcuda.so.1"
+          cd "$RUNNER_TEMP"
+          LFS_HOME="$RUNNER_TEMP/lichtfeld-smoke" LD_LIBRARY_PATH="$stub_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+            "$GITHUB_WORKSPACE/dist/LichtFeld-Studio/bin/run_lichtfeld.sh" --help
+
+      - name: Package Linux archive
+        id: package
+        run: |
+          version=$(awk 'NF && $1 !~ /^#/ { print $1; exit }' .github/nightly-target-version.txt)
+          if [[ ! $version =~ ^[0-9]+(\.[0-9]+){1,3}$ ]]; then
+            echo 'Invalid version in .github/nightly-target-version.txt' >&2
+            exit 1
+          fi
+          name="LichtFeld-Studio-linux-x86_64-v${version}.dev$(date -u +%Y%m%d)+${GITHUB_SHA:0:8}"
+          tar -czf "$name.tar.gz" -C dist LichtFeld-Studio
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - name: Upload Linux package
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: |
+            ${{ steps.package.outputs.name }}.tar.gz
+            ${{ steps.package.outputs.name }}.tar.gz.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 90
+
+      - name: Upload build diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-build-diagnostics-${{ github.run_attempt }}
+          path: |
+            build/CMakeFiles/CMakeConfigureLog.yaml
+            build/vcpkg-manifest-install.log
+          if-no-files-found: ignore
+          retention-days: 7
